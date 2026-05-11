@@ -1,0 +1,10 @@
+# Don't ship test data / benchmark output / baseline into the container —
+# we're verifying the build, not re-running benchmarks.
+data/
+bench/results/
+third_party/
+build/
+build-linux/
+docs/_build/
+.git/
+*.pdf

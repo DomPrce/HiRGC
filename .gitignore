@@ -1,0 +1,68 @@
+# Build artefacts
+build/
+cmake-build-*/
+out/
+*.o
+*.obj
+*.so
+*.dylib
+*.dll
+*.a
+*.exe
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+CMakeScripts/
+Testing/
+Makefile
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+CTestTestfile.cmake
+_deps/
+
+# Test data (fetched on demand)
+data/
+!data/.gitkeep
+
+# Benchmark output
+bench/results/
+bench/runs/
+
+# Baseline reference build
+third_party/HiRGC/
+third_party/*/build/
+
+# LaTeX
+docs/*.aux
+docs/*.log
+docs/*.toc
+docs/*.out
+docs/*.lof
+docs/*.lot
+docs/*.bbl
+docs/*.blg
+docs/*.synctex.gz
+docs/*.fdb_latexmk
+docs/*.fls
+docs/_build/
+docs/slides/*.aux
+docs/slides/*.log
+docs/slides/*.nav
+docs/slides/*.snm
+docs/slides/*.toc
+docs/slides/*.out
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
