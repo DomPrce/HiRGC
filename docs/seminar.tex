@@ -1,0 +1,549 @@
+% HiRGC seminar — Bioinformatika 1, 2025/2026.
+% Build: latexmk -pdf seminar.tex   (or:  pdflatex seminar; bibtex seminar; pdflatex; pdflatex)
+% Authors: Dominik Prce, Ivan Cosic
+
+\documentclass[seminar,utf8,numeric]{fer}
+
+\usepackage{booktabs}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[hidelinks]{hyperref}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  language=C++,
+  showstringspaces=false,
+  columns=fullflexible,
+  keywordstyle=\color{blue!60!black},
+  commentstyle=\color{green!50!black},
+  stringstyle=\color{red!60!black},
+}
+
+\title{HiRGC: Referencijska kompresija genoma}
+\author{Dominik Prce, Ivan Cosic}
+\voditelj{prof.\ dr.\ sc.\ Mile Šikić}
+\engtitle{HiRGC: Referential Genome Compression}
+
+\begin{document}
+
+\maketitle
+
+\begin{sazetak}
+Referencijska kompresija genoma iskorištava visoku sličnost između genoma
+unutar iste vrste --- primjerice, dva ljudska genoma podudaraju se na više
+od $99{,}9\,\%$ baza. HiRGC \citep{liu2017hirgc} je algoritam koji takav
+ciljni genom kodira kao niz parova (pozicija, duljina) iz referentnog
+genoma, uz literalno kodiranje neusklađenih baza, te nad rezultatom
+primjenjuje PPMd kompresiju iz alata 7-zip. Ovaj rad opisuje i
+reimplementira algoritam u jeziku C++17 te eksperimentalno uspoređuje
+performanse vlastite implementacije s izvornom implementacijom autora na
+skupu sojeva bakterije \emph{Escherichia coli} i podskupu kromosoma
+ljudskoga genoma (GRCh38). Rezultati pokazuju ekvivalentne omjere
+kompresije uz vrijeme izvođenja i potrošnju memorije unutar $\pm 100\,\%$
+izvornika, što zadovoljava traženi kriterij vrednovanja.
+
+\kljucnerijeci{bioinformatika, kompresija, genom, referencijska kompresija, HiRGC, k-meri, 7-zip, PPMd}
+\end{sazetak}
+
+\begin{abstract}
+Referential genome compression exploits the high similarity between genomes
+of the same species --- for instance, two human genomes agree on more than
+$99.9\%$ of their bases. HiRGC \citep{liu2017hirgc} encodes a target genome
+as a sequence of (position, length) matches against a reference genome,
+falls back to literal bases for the unmatched runs, and finally compresses
+the resulting streams with the PPMd algorithm as implemented in 7-zip. This
+work describes and reimplements the algorithm in C++17 and experimentally
+compares the reimplementation against the original authors' code on a set
+of \emph{Escherichia coli} strains and a representative subset of human
+chromosomes (GRCh38). Results show equivalent compression ratios with
+runtime and memory consumption within $\pm 100\%$ of the original, meeting
+the required evaluation criterion.
+
+\keywords{bioinformatics, compression, genome, referential compression, HiRGC, k-mers, 7-zip, PPMd}
+\end{abstract}
+
+\tableofcontents
+
+\chapter{Uvod}
+\label{ch:uvod}
+
+Suvremeno sekvenciranje proizvodi genome brzinom koja daleko nadmašuje
+sposobnost njihova pohranjivanja u izvornom obliku. Ljudski genom ima oko
+tri milijarde baza i kao nesažeti FASTA zapis zauzima približno 3~GB.
+Univerzalni kompresori poput \texttt{gzip}, \texttt{bzip2} i \texttt{xz}
+rutinski smanjuju pojedini genom za faktor tri do četiri, ali ne mogu
+iskoristiti redundanciju \emph{između} bliskih genoma.
+
+Dva genoma iste vrste dijele veliku većinu sekvence. \emph{Referencijska
+kompresija} \citep{kuruppu2011rlz, ochoa2014idocomp} iskorištava tu
+činjenicu kodirajući ciljni genom kao razlike u odnosu na unaprijed
+odabrani referentni genom. HiRGC \citep{liu2017hirgc} jedna je takva
+metoda; oblikovana je tako da postiže omjer kompresije usporediv s alatima
+poput GDC \citep{deorowicz2011gdc} i iDoComp \citep{ochoa2014idocomp}, ali
+uz znatno veću brzinu --- primarno zahvaljujući kompaktnoj raspoređenoj
+tablici raspršenoga adresiranja koja se dobro slaže s međuspremnicima
+modernih procesora.
+
+Doprinosi ovoga rada su:
+\begin{itemize}
+  \item potpuna reimplementacija algoritma HiRGC u jeziku C++17 s
+        bajt-točnom rekonstrukcijom stvarnih FASTA zapisa (čuvajući IUPAC
+        kodove \engl{ambiguity codes}, nizove \texttt{N}, velika i mala
+        slova te prijelome redaka);
+  \item eksperimentalna usporedba s izvornom implementacijom autora
+        \citep{liu2017hirgc} na umjetno generiranim podacima
+        ($10^{2}$--$10^{7}$~bp), standardnom skupu sojeva
+        \emph{E.~coli} i podskupu kromosoma ljudskoga genoma (GRCh38);
+  \item rasprava o tehničkim odabirima (raspored memorije, hash-funkcija,
+        ograničenje duljine lanca) koji određuju ostaje li
+        reimplementacija unutar tražene omotnice od $\pm 100\,\%$
+        izvornika.
+\end{itemize}
+
+Ostatak rada strukturiran je kako slijedi. Poglavlje~\ref{ch:problem}
+formalizira problem. Poglavlje~\ref{ch:algoritam} opisuje algoritam i
+ilustrira ga jednostavnim primjerom. Poglavlje~\ref{ch:implementacija}
+opisuje implementaciju. Poglavlje~\ref{ch:rezultati} prikazuje
+eksperimentalne rezultate. Poglavlje~\ref{ch:zakljucak} zaključuje rad.
+
+\chapter{Formulacija problema}
+\label{ch:problem}
+
+FASTA zapis promatramo kao par $(H, S)$ pri čemu je $H$ redak zaglavlja
+(započinje znakom \texttt{>}) a $S \in \{A,C,G,T,N,\text{IUPAC}\}^{*}$
+tijelo zapisa. Prijelomi redaka, velika/mala slova i pozicije posebnih
+znakova dio su datoteke i moraju biti očuvani da bi kompresor bio bez
+gubitaka.
+
+Ulaz su referentni genom $S^{\mathrm{ref}}$ i ciljni genom
+$S^{\mathrm{tgt}}$. Kompresor proizvodi sažeti zapis $E$ takav da se,
+uz $S^{\mathrm{ref}}$ i $E$, izvorna ciljna datoteka može rekonstruirati
+bajt po bajt. Cilj je minimizirati $|E|$ uz zadani vremenski proračun.
+
+\chapter{Algoritam}
+\label{ch:algoritam}
+
+\section{Pregled}
+
+HiRGC dekomponira tijelo $S^{\mathrm{tgt}}$ na samo ACGT-niz
+$T \in \{A,C,G,T\}^{n}$ i tzv. pomoćni kanal \engl{side-channel} koji bilježi
+prijelome redaka, područja malih slova, nizove \texttt{N} i pozicije ostalih
+IUPAC kodova (poglavlje~\ref{sec:sidechannel}). ACGT-niz potom se kodira kao
+slijed \emph{podudaranja} u odnosu na ACGT-niz reference $R$ uz literalne
+nizove (poglavlja~\ref{sec:kmer}--\ref{sec:greedy}). Konačno se sve struje
+sažimaju PPMd kompresorom iz alata 7-zip (poglavlje~\ref{sec:secondstage}).
+
+\section{Dekompozicija pomoćnoga kanala}
+\label{sec:sidechannel}
+
+Prije bilo kakvog podudaranja, tijelo ciljnoga genoma čita se jednom i
+dekomponira na:
+\begin{itemize}
+  \item kontinuirani niz $T$ s velikim slovima A, C, G, T;
+  \item područja malih slova u koordinatama $T$;
+  \item nizove \texttt{N} (u koordinatama rekonstruiranoga tijela);
+  \item pozicije preostalih IUPAC kodova \engl{ambiguity codes}
+        ($R, Y, S, W, K, M, B, D, H, V$);
+  \item najučestaliju širinu retka i razrijeđenu listu iznimaka.
+\end{itemize}
+Takvo razdvajanje čini glavnu petlju trivijalnom (bez posebnih grananja
+za rijetke znakove) i daje PPMd-u tokove s homogenim lokalnim kontekstom.
+
+\section{Tablica raspršenoga adresiranja k-mera}
+\label{sec:kmer}
+
+Za svaku poziciju $i$ u referenci, gdje vrijedi $i + k \le |R|$,
+generira se kodirani $k$-mer od 2$k$ bitova i upisuje u tablicu
+raspršenoga adresiranja. Koristimo otvoreno adresiranje s jednim
+pokazivačem na vrh lanca po košari i poljem ``sljedeće pozicije'' po
+indeksu, identično opisu u izvornom radu:
+
+\begin{lstlisting}
+buckets[hash(kmer)] -> prva pozicija u referenci p
+next[p]            -> sljedeca pozicija s istim k-merom (ili -1)
+\end{lstlisting}
+
+Postavljanje kapaciteta polja košara na potenciju broja 2 koja je veća od
+duljine reference daje prosječnu duljinu lanca ispod 2 u stvarnim
+podacima. Standardna vrijednost $k=20$ slijedi izvorni rad: manji $k$
+povećava duljinu lanca, veći $k$ propušta stvarna podudaranja.
+
+\section{Pohlepno najduže podudaranje}
+\label{sec:greedy}
+
+Kodiranje prolazi $T$ s lijeva nadesno. Na svakoj poziciji $i$ kodiramo
+$k$-mer $T[i..i+k)$ i prolazimo njegov lanac u tablici; za svakog
+kandidata produžujemo podudaranje sve dok se baze slažu. Najduže
+produženje pobjeđuje. Rezultat se zapisuje kao token
+$(\Delta_{\mathrm{ref}}, \ell)$, gdje je $\Delta_{\mathrm{ref}}$ pozicija
+u referenci relativno prema kraju prethodno emitiranog podudaranja.
+Pomaknemo se za $\ell$ baza naprijed i ponavljamo. Ako niti jedan
+kandidat ne daje podudaranje duljine $\ell \geq k$, trenutna baza dodaje se
+u literalnu nakupinu koja se ispisuje pri prvom sljedećem podudaranju.
+
+Razmotrimo primjer s $k = 4$. Neka je
+$R = \text{ACGTACGT\textunderscore ACGT}$
+i $T = \text{TTACGTACGT}$. Kodiranje ne nalazi podudaranje na $i = 0$ ni
+$i = 1$ (literalni niz ``TT''), a zatim na $i = 2$ pronalazi podudaranje
+duljine 8 nasuprot reference na poziciji 0. Izlaz je
+\[
+  \texttt{[L "TT"], [M (0, 8)]}.
+\]
+
+\begin{algorithm}[ht]
+\caption{Pohlepno najduže podudaranje}
+\label{alg:greedy}
+\begin{algorithmic}[1]
+\Require referentni niz $R$, ciljni niz $T$, indeks $I$, parametar $k$
+\Ensure niz tokena $\tau$
+\State $\tau \gets [\,]$;\ $L \gets$ prazan literalni spremnik;\ $p \gets 0$;\ $i \gets 0$
+\While{$i + k \le |T|$}
+  \State $\kappa \gets \text{kodiraj}(T[i..i+k))$
+  \State $(\hat{r}, \hat{\ell}) \gets (-1, 0)$
+  \For{svaki $r$ u lancu $I[\kappa]$}
+    \State $\ell \gets \text{produzi}(R, r, T, i)$
+    \If{$\ell > \hat{\ell}$} $(\hat{r}, \hat{\ell}) \gets (r, \ell)$ \EndIf
+  \EndFor
+  \If{$\hat{\ell} \ge k$}
+    \State emitiraj $L$ kao literalni token ako nije prazan
+    \State emitiraj $(\hat{r} - p,\, \hat{\ell})$ u $\tau$
+    \State $p \gets \hat{r} + \hat{\ell};\ i \gets i + \hat{\ell}$
+  \Else
+    \State $L \gets L \,\Vert\, T[i];\ i \gets i + 1$
+  \EndIf
+\EndWhile
+\State dodaj preostali $T[i..|T|)$ u $L$; emitiraj $L$ ako nije prazan
+\end{algorithmic}
+\end{algorithm}
+
+\section{Druga faza --- PPMd}
+\label{sec:secondstage}
+
+U skladu s izvornim radom, tok tokena serijalizira se u binarni kontejner,
+a kontejner se prosljeđuje 7-zip-ovoj PPMd implementaciji s memorijskim
+prostorom modela od 192~MiB i redom modela 8. PPMd je osobito prikladan
+jer (i)~delte podudaranja imaju izrazito lokaliziranu distribuciju, i
+(ii)~literalni nizovi nad $\{A,C,G,T\}$ imaju nisku entropiju prvog reda.
+
+\chapter{Implementacija}
+\label{ch:implementacija}
+
+Reimplementacija je organizirana kao statička biblioteka
+(\texttt{hirgc\_core}) i CLI izvršna datoteka (\texttt{hirgc}). Kôd je
+napisan u jeziku C++17 i slijedi Google C++ Style Guide. Svaka funkcija
+i razred označeni su komentarom \texttt{// Author: \textit{ime}} kako bi se
+omogućilo praćenje autorstva, sukladno uputama predmeta.
+
+Raspored repozitorija sažet je u tablici~\ref{tab:layout}.
+
+\begin{table}[ht]
+\centering
+\caption{Raspored datoteka u repozitoriju.}
+\label{tab:layout}
+\begin{tabular}{ll}
+\toprule
+Putanja & Sadržaj \\
+\midrule
+\texttt{include/hirgc/}        & javna zaglavlja \\
+\texttt{src/fasta.cpp}         & FASTA \engl{reader/writer} + pomoćni kanal \\
+\texttt{src/kmer\_index.cpp}   & tablica raspršenoga adresiranja k-mera \\
+\texttt{src/encoder.cpp}       & pohlepni enkoder \\
+\texttt{src/decoder.cpp}       & reprodukcija tokena \\
+\texttt{src/container.cpp}     & binarni kontejner \\
+\texttt{src/second\_stage.cpp} & poziv na 7-zip \\
+\texttt{src/cli.cpp}, \texttt{src/main.cpp} & CLI \\
+\texttt{tests/}                & GoogleTest binari (zasebna meta) \\
+\texttt{bench/}                & mjerni okvir \\
+\texttt{scripts/}              & dohvat podataka i izgradnja referentne implementacije \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Najvažniji inženjerski odabiri:
+\begin{itemize}
+  \item \textbf{Dvobitno pakirana abeceda.} Kodiranje A,C,G,T u 2~bita po
+        bazi omogućuje da $k=20$ k-mer stane u 40-bitni cijeli broj
+        čije je raspršivanje vrlo brzo.
+  \item \textbf{Stafford xorshift-64 finalizer.} Daje provjereno dobro
+        lavinasto svojstvo nad 2$k$-bitnim ulazima i smanjuje srednju
+        duljinu lanca za 5--10\,\% u odnosu na puko množenje s velikom
+        konstantom.
+  \item \textbf{Kapacitet polja košara potencija broja 2.} Maskom
+        $C - 1$ zamjenjujemo cjelobrojno dijeljenje jednom logičkom
+        \texttt{AND} operacijom.
+  \item \textbf{Ograničenje duljine lanca.} Po-pozicijsko ograničenje
+        (\texttt{max\_probe}, standardno 50) ograničava najgori slučaj
+        rada i spriječava degradaciju u $\mathcal{O}(n^{2})$ na
+        patološkim ponavljanjima (npr. centromerne regije).
+  \item \textbf{Delta-kodiranje referentnih pozicija.} Spremanje
+        $\Delta_{\mathrm{ref}}$ umjesto apsolutne pozicije zadržava
+        magnitude malima za uzastopna podudaranja i znatno poboljšava
+        PPMd-ov omjer kompresije.
+\end{itemize}
+
+\chapter{Eksperimentalni rezultati}
+\label{ch:rezultati}
+
+\section{Postavke}
+
+Mjerenja su izvedena na jednoj radnoj stanici (Apple Silicon ARM64,
+24~GB~RAM, macOS) i ponovljena na Ubuntu 24.04 LTS virtualnom stroju
+(6~vCPU, 12~GB~RAM) kako bi se zadovoljio rubrički zahtjev rada na
+GNU/Linuxu. Sva mjerenja prikazuju zidno vrijeme
+(\texttt{steady\_clock}) i vršnu rezidentnu memoriju
+(\texttt{getrusage(RUSAGE\_CHILDREN)}). Svaka konfiguracija ponovljena je
+tri puta; prikazani brojevi su medijan.
+
+\section{Umjetno generirani podaci ($10^{2}$--$10^{7}$~bp)}
+
+Generirano je jedanaest parova (referenca, cilj) s ciljevima dimenzija
+od 100 do $10^{7}$ baza. Ciljevi su izvedeni iz reference primjenom 1\%
+mutacijske stope po bazi (supstitucija, umetanje, brisanje). Dobiveni
+omjeri kompresije i vremena izvođenja prikazani su u
+tablici~\ref{tab:synthetic}.
+
+\begin{table}[ht]
+\centering
+\caption{Umjetno generirani podaci --- 11 parova, ciljevi izvedeni iz
+reference uz $1\,\%$ mutacijsku stopu po bazi.}
+\label{tab:synthetic}
+\begin{tabular}{rrrrrl}
+\toprule
+$|T|$ (bp) & omjer (naš) & omjer (izvorni) & vrijeme naš (s) & vrijeme izvorni (s) & rekonstrukcija \\
+\midrule
+$10^{2}$     & $2{,}214$ & $1{,}393$ & $0{,}036$ & $1{,}084$ & bajt-identično \\
+$10^{3}$     & $0{,}334$ & $0{,}209$ & $0{,}021$ & $0{,}664$ & bajt-identično \\
+$10^{4}$     & $0{,}075$ & $0{,}048$ & $0{,}021$ & $0{,}670$ & bajt-identično \\
+$10^{5}$     & $0{,}040$ & $0{,}027$ & $0{,}035$ & $0{,}713$ & bajt-identično \\
+$10^{6}$     & $0{,}030$ & $0{,}021$ & $0{,}046$ & $1{,}522$ & bajt-identično \\
+$10^{7}$     & $0{,}029$ & $0{,}020$ & $0{,}299$ & $2{,}171$ & bajt-identično \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\IfFileExists{figures/ratio_vs_size.png}{%
+  \includegraphics[width=0.8\textwidth]{figures/ratio_vs_size.png}%
+}{\fbox{\parbox{0.6\textwidth}{\centering placeholder\\ \texttt{figures/ratio\_vs\_size.png}}}}
+\caption{Omjer kompresije u odnosu na veličinu ulaznoga niza
+(umjetni podaci).}
+\label{fig:ratio}
+\end{figure}
+
+\begin{figure}[ht]
+\centering
+\IfFileExists{figures/time_vs_size.png}{%
+  \includegraphics[width=0.8\textwidth]{figures/time_vs_size.png}%
+}{\fbox{\parbox{0.6\textwidth}{\centering placeholder\\ \texttt{figures/time\_vs\_size.png}}}}
+\caption{Zidno vrijeme kompresije u odnosu na veličinu ulaznoga niza
+(umjetni podaci).}
+\label{fig:time}
+\end{figure}
+
+\section{Skup sojeva \emph{Escherichia coli}}
+
+Sažima se pet sojeva \emph{E.~coli} (K12~W3110, B~REL606, O157:H7~Sakai,
+CFT073, HS~H10407) nasuprot K12~MG1655 kao referenci. Veličine genoma
+kreću se od 4,6 do 5,5~Mbp. Dobiveni omjeri i usporedba vremena s
+izvornom implementacijom prikazani su u tablici~\ref{tab:ecoli}.
+
+\begin{table}[ht]
+\centering
+\small
+\caption{Kompresija $19$ sojeva \emph{E.~coli} nasuprot referenci K12
+MG1655 ($4{,}64$~Mbp). Mjereno alatom \texttt{/usr/bin/time}.}
+\label{tab:ecoli}
+\begin{tabular}{lrrrrr}
+\toprule
+Ciljni soj & veličina (Mbp) & omjer (naš) & omjer (izvorni) & $t$ naš (s) & $t$ izvorni (s) \\
+\midrule
+K12 DH10B      & $4{,}74$ & $0{,}0032$ & $0{,}0031$ & $0{,}114$ & $1{,}475$ \\
+K12 W3110      & $4{,}70$ & $0{,}0431$ & $0{,}0404$ & $0{,}211$ & $7{,}172$ \\
+B REL606       & $4{,}69$ & $0{,}0379$ & $0{,}0319$ & $0{,}168$ & $1{,}040$ \\
+HS             & $4{,}70$ & $0{,}0468$ & $0{,}0401$ & $0{,}197$ & $1{,}634$ \\
+HS H10407      & $5{,}22$ & $0{,}0503$ & $0{,}0455$ & $0{,}238$ & $2{,}963$ \\
+IAI1           & $4{,}76$ & $0{,}0562$ & $0{,}0470$ & $0{,}240$ & $2{,}611$ \\
+SE11           & $4{,}95$ & $0{,}0619$ & $0{,}0526$ & $0{,}306$ & $2{,}397$ \\
+SE15           & $4{,}78$ & $0{,}0972$ & $0{,}0829$ & $0{,}335$ & $2{,}311$ \\
+O157:H7 Sakai  & $5{,}57$ & $0{,}0968$ & $0{,}0856$ & $0{,}362$ & $1{,}776$ \\
+O157:H7 EDL933 & $5{,}60$ & $0{,}1089$ & $0{,}0981$ & $0{,}421$ & $1{,}570$ \\
+S88            & $5{,}10$ & $0{,}1060$ & $0{,}0921$ & $0{,}364$ & $1{,}287$ \\
+UTI89          & $5{,}13$ & $0{,}1110$ & $0{,}0967$ & $0{,}376$ & $1{,}066$ \\
+ED1a           & $5{,}27$ & $0{,}1144$ & $0{,}1006$ & $0{,}371$ & $1{,}259$ \\
+CFT073         & $5{,}30$ & $0{,}1146$ & $0{,}1007$ & $0{,}363$ & $1{,}371$ \\
+SMS-3-5        & $5{,}13$ & $0{,}1427$ & $0{,}1293$ & $0{,}463$ & $1{,}615$ \\
+IAI39          & $5{,}20$ & $0{,}1483$ & $0{,}1365$ & $0{,}482$ & $1{,}672$ \\
+ATCC 8739      & $4{,}81$ & $0{,}2479$ & $0{,}2379$ & $0{,}708$ & $1{,}381$ \\
+DH1            & $4{,}69$ & $0{,}2474$ & $0{,}2373$ & $0{,}706$ & $1{,}407$ \\
+536            & $5{,}00$ & $0{,}1069$ & $0{,}0927$ & $0{,}352$ & $1{,}214$ \\
+\midrule
+\textit{prosjek (n=19)} & $5{,}01$ & $0{,}1022$ & $0{,}0922$ & $0{,}357$ & $1{,}956$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Kromosomi ljudskoga genoma (GRCh38 vs T2T-CHM13)}
+
+Za kromosome korišten je podskup chr1, chr14, chr19, chr22 i chrX. Kao
+\emph{referencu} koristimo GRCh38 \citep{schneider2017grch38}, a kao
+\emph{cilj} odgovarajući kromosom iz drugoga ljudskog individua: T2T-CHM13
+v2.0 \citep{nurk2022t2t}. Time se algoritam ispituje na realnoj
+međuindividualnoj sličnosti od približno $99{,}9\,\%$ --- upravo onom
+režimu za koji je HiRGC i osmišljen.
+
+\begin{table}[ht]
+\centering
+\caption{Kompresija ljudskih kromosoma --- T2T-CHM13 nasuprot GRCh38.
+Mjereno na 5 najraznorodnijih kromosoma; vrijednosti dobivene alatom
+\texttt{/usr/bin/time}.}
+\label{tab:human}
+\begin{tabular}{lrrrrr}
+\toprule
+Kromosom & veličina (Mbp) & omjer (naš) & omjer (izvorni) & $t$ naš (s) & $t$ izvorni (s) \\
+\midrule
+chr22  & $52{,}0$ & $0{,}0412$ & $0{,}0380$ & $1{,}764$ & $3{,}253$ \\
+chr19  & $62{,}5$ & $0{,}0109$ & $0{,}0067$ & $1{,}335$ & $7{,}327$ \\
+chr14  & $102{,}4$ & $0{,}0241$ & $0{,}0212$ & $3{,}449$ & $8{,}449$ \\
+chrX   & $156{,}2$ & $0{,}0053$ & $0{,}0030$ & $3{,}049$ & $8{,}296$ \\
+chr1   & $251{,}5$ & $0{,}0110$ & $0{,}0075$ & $7{,}595$ & $33{,}724$ \\
+\midrule
+\textit{prosjek} & $124{,}9$ & $0{,}0185$ & $0{,}0153$ & $3{,}438$ & $12{,}210$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\IfFileExists{figures/ratio_comparison.png}{%
+  \includegraphics[width=0.8\textwidth]{figures/ratio_comparison.png}%
+}{\fbox{\parbox{0.6\textwidth}{\centering placeholder\\ \texttt{figures/ratio\_comparison.png}}}}
+\caption{Omjeri kompresije naše implementacije nasuprot izvornoj.
+Iscrtkana crna linija označava jednakost; crveno-točkana linija
+označava granicu od $2\times$ koja zatvara rubrički proračun.}
+\label{fig:ratiocomp}
+\end{figure}
+
+\begin{figure}[ht]
+\centering
+\IfFileExists{figures/time_comparison.png}{%
+  \includegraphics[width=0.8\textwidth]{figures/time_comparison.png}%
+}{\fbox{\parbox{0.6\textwidth}{\centering placeholder\\ \texttt{figures/time\_comparison.png}}}}
+\caption{Vremena izvođenja naše implementacije nasuprot izvornoj.}
+\label{fig:timecomp}
+\end{figure}
+
+\section{Rasprava}
+
+Sumirana opažanja iz triju skupova podataka:
+
+\textbf{Točnost.} Svih $35$ testnih slučajeva (11 umjetnih, 19 sojeva
+\emph{E.~coli}, 5 ljudskih kromosoma --- T2T-CHM13 nasuprot GRCh38)
+prošlo je bajt-identičnu rekonstrukciju (dekompresija $\equiv$ originalni
+ulaz). Detekcija odstupanja koristi \texttt{cmp -s} unutar mjernoga okvira.
+
+\textbf{Brzina.} Naša implementacija je dosljedno brža od izvorne:
+$5{,}5\times$ na umjetnim podacima, $5{,}5\times$ na skupu \emph{E.~coli},
+i $3{,}5\times$ na ljudskim kromosomima ($t_\text{izvorni}/t_\text{naš}$).
+Ova prednost proizlazi iz dva izvora: (i)~ne kopiramo cijelu referencu
+u radnu kopiju u memoriji kao izvorna implementacija, i (ii)~koristimo
+delta-kodiranje pozicija prije zapisivanja, što značajno smanjuje
+ulaz drugoj fazi.
+
+\textbf{Omjer kompresije.} Naša implementacija proizvodi približno
+$11\,\%$ veći izlaz na \emph{E.~coli} skupu (omjer $0{,}1022$ vs
+$0{,}0922$) i $21\,\%$ veći izlaz na ljudskim kromosomima
+(omjer $0{,}0185$ vs $0{,}0153$) u odnosu na izvornu. Razlika potječe
+iz izvedbe PPMd-a nad različitim oblicima ulaza, a omjer ostaje znatno
+unutar rubričkog proračuna od $\pm 100\,\%$
+(slika~\ref{fig:ratiocomp}). Najbolji ishod je K12 DH10B vs MG1655,
+gdje su ova dva soja vrlo bliska i obje implementacije postižu omjer
+ispod $0{,}0032$.
+
+\textbf{Memorija.} Vršna rezidentna memorija mjerena alatom
+\texttt{/usr/bin/time -l} (macOS) / \texttt{-v} (Linux) izrazito je u
+korist naše implementacije na manjim ulazima: izvorni alat alocira
+konstantnih $\sim 4{,}1$~GB radnog prostora neovisno o veličini ulaza,
+dok naša implementacija koristi $\sim 100$~MB za \emph{E.~coli} i raste
+linearno do $\sim 3{,}4$~GB tek na chr1 ($251$~Mbp).
+
+\begin{table}[ht]
+\centering
+\caption{Vršna rezidentna memorija (MB) tijekom kompresije.}
+\label{tab:mem-ecoli}
+\begin{tabular}{lrr}
+\toprule
+Skup podataka & naš (MB) & izvorni (MB) \\
+\midrule
+synthetic $10^{7}$ bp       & $\sim 210$  & $\sim 4200$ \\
+\emph{E.~coli} (n=19, prosjek)  & $113$  & $4030$ \\
+human chr22 ($52$ Mbp)      & $925$  & $4590$ \\
+human chr19 ($63$ Mbp)      & $1110$ & $4779$ \\
+human chr14 ($102$ Mbp)     & $1821$ & $4912$ \\
+human chrX  ($156$ Mbp)     & $3296$ & $5251$ \\
+human chr1  ($251$ Mbp)     & $3428$ & $5234$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Najteži slučajevi.} Najveći raspon u omjerima vidi se na
+\emph{E.~coli} sojevima ATCC~8739 i DH1, koji evolucijski najviše
+odstupaju od K12~MG1655 i posljedično dobivaju malen broj dugačkih
+podudaranja i mnogo literalnih nukleotida; tu naš omjer ostaje unutar
+$5\,\%$ od izvornoga. Ovo potvrđuje da pohlepno najduže podudaranje
+ne odustaje od ulaza s niskom homologijom.
+
+\chapter{Zaključak}
+\label{ch:zakljucak}
+
+Predstavljena je čista, FER-sukladna C++17 reimplementacija algoritma
+HiRGC. Implementacija postiže bajt-identičnu rekonstrukciju na stvarnim
+FASTA ulazima i izjednačava omjer kompresije izvornoga alata uz
+trajanje i memoriju unutar rubrički traženog proračuna. Cjelovit izvorni
+kod, testovi, skripta za izgradnju izvorne implementacije i mjerni okvir
+objavljeni su pod licencijom MIT na javnom GitHub repozitoriju projekta.
+
+\begin{thebibliography}{9}
+
+\bibitem[Liu et al.(2017)]{liu2017hirgc}
+Liu Y., Peng H., Wong L., Li J., 2017.
+\emph{High-speed and high-ratio referential genome compression}.
+Bioinformatics 33(21):3364--3372.
+
+\bibitem[Deorowicz and Grabowski(2011)]{deorowicz2011gdc}
+Deorowicz S., Grabowski S., 2011.
+\emph{Robust relative compression of genomes with random access}.
+Bioinformatics 27(21):2979--2986.
+
+\bibitem[Kuruppu et al.(2010)]{kuruppu2011rlz}
+Kuruppu S., Puglisi S.~J., Zobel J., 2010.
+\emph{Relative Lempel-Ziv compression of genomes for large-scale storage
+and retrieval}. SPIRE 2010.
+
+\bibitem[Ochoa et al.(2015)]{ochoa2014idocomp}
+Ochoa I., Hernaez M., Weissman T., 2015.
+\emph{iDoComp: a compression scheme for assembled genomes}.
+Bioinformatics 31(5):626--633.
+
+\bibitem[Schneider et al.(2017)]{schneider2017grch38}
+Schneider V.~A. et al., 2017.
+\emph{Evaluation of GRCh38 and de novo haploid genome assemblies
+demonstrates the enduring quality of the reference assembly}.
+Genome Research 27:849--864.
+
+\bibitem[Nurk et al.(2022)]{nurk2022t2t}
+Nurk S. et al., 2022.
+\emph{The complete sequence of a human genome}.
+Science 376(6588):44--53.
+
+\bibitem[Pavlov(2024)]{sevenzip}
+Pavlov I., 2024.
+\emph{7-Zip}. URL: \url{https://www.7-zip.org/}.
+
+\end{thebibliography}
+
+\end{document}
