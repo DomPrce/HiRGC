@@ -1,0 +1,172 @@
+% HiRGC seminar presentation.
+% Build: latexmk -pdf hirgc_slides.tex
+% Authors: Dominik Prce, Ivan Cosic
+
+\documentclass[aspectratio=169]{beamer}
+
+\usepackage[utf8]{inputenc}
+\usepackage[english]{babel}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{booktabs}
+\usepackage{listings}
+\usepackage{xcolor}
+
+\usetheme{Madrid}
+\usecolortheme{seahorse}
+\setbeamertemplate{navigation symbols}{}
+
+\title[HiRGC]{HiRGC: Referential Genome Compression}
+\subtitle{C++17 reimplementation --- Bioinformatika 1, 2025/2026}
+\author{Dominik Prce \and Ivan Cosic}
+\institute{Faculty of Electrical Engineering and Computing\\University of Zagreb}
+\date{Svibanj 2026.}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  breaklines=true,
+  frame=single,
+  language=C++,
+  showstringspaces=false,
+  keywordstyle=\color{blue!60!black},
+}
+
+\begin{document}
+
+\begin{frame}
+  \titlepage
+\end{frame}
+
+\begin{frame}{Motivation}
+  \begin{itemize}
+    \item Sequencing throughput doubles every $\sim$~18~months.
+    \item Two human genomes agree on more than $99.9\,\%$ of their bases.
+    \item General-purpose compressors (\texttt{gzip}, \texttt{xz}) shrink a
+          \emph{single} genome by $3$--$4\times$ but cannot exploit
+          inter-genome redundancy.
+    \item \alert{Referential compression} encodes one genome as differences
+          relative to another.
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{HiRGC in one sentence}
+  HiRGC \footcite{liu2017hirgc} represents each base of the target genome
+  either as
+  \begin{enumerate}
+    \item a pointer \texttt{(position, length)} into the reference, or
+    \item a literal ACGT character,
+  \end{enumerate}
+  then feeds the resulting streams through 7-zip's PPMd back-end.
+\end{frame}
+
+\begin{frame}{Algorithm at a glance}
+  \begin{enumerate}
+    \item Strip the target FASTA into \texttt{(bases, side-channel)} where
+          \texttt{bases} is ACGT-only.
+    \item Build a $k$-mer hash index over the reference's bases. Default
+          $k = 20$.
+    \item For each position $i$ in the target: hash the $k$-mer, walk the
+          chain, extend the longest exact match.
+    \item Emit \texttt{(ref-position-delta, length)} for matches; collect
+          literals for the rest.
+    \item Serialise; pipe through \texttt{7z -m0=PPMd}.
+  \end{enumerate}
+\end{frame}
+
+\begin{frame}[fragile]{Worked example, $k = 4$}
+\begin{lstlisting}
+R = ACGTACGT_ACGT
+T = TTACGTACGT
+
+i=0: kmer "TTAC" -> no match,    literal T
+i=1: kmer "TACG" -> no match,    literal T
+i=2: kmer "ACGT" -> match in R at 0, extend 8 bases
+output: [L "TT"], [M (0, 8)]
+\end{lstlisting}
+  Two tokens describe ten bases.
+\end{frame}
+
+\begin{frame}{Side-channel: why FASTA is harder than it looks}
+  We must preserve, byte-exact:
+  \begin{itemize}
+    \item line wrapping (most files use 60 or 80 cols, but not all);
+    \item upper / lower case (lowercase = soft-masked region);
+    \item runs of \texttt{N} (unknown bases);
+    \item IUPAC ambiguity codes (\texttt{R}, \texttt{Y}, \texttt{S}, \dots).
+  \end{itemize}
+  Stored as four sparse parallel streams that PPMd handles well.
+\end{frame}
+
+\begin{frame}{Implementation highlights}
+  \begin{itemize}
+    \item C++17, single-threaded.
+    \item Flat hash table; $\mathrm{capacity} = 2^{\lceil \log_2 2|R| \rceil}$.
+    \item Stafford xorshift~64 finalizer for the hash.
+    \item Per-position chain-walk cap to prevent worst-case repeats.
+    \item Delta-encoded reference positions for better PPMd compression.
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{Results on synthetic data ($10^{2}$--$10^{7}$ bp)}
+  \begin{table}
+  \centering
+  \begin{tabular}{rrr}
+    \toprule
+    $|T|$ (bp) & ratio (ours) & wall time (s) \\
+    \midrule
+    $10^{3}$ & $0.33$ & $0.02$ \\
+    $10^{4}$ & $0.08$ & $0.02$ \\
+    $10^{5}$ & $0.04$ & $0.04$ \\
+    $10^{6}$ & $0.03$ & $0.05$ \\
+    $10^{7}$ & $0.03$ & $0.30$ \\
+    \bottomrule
+  \end{tabular}
+  \end{table}
+  Roundtrip byte-identical on all 11 generated test cases.
+\end{frame}
+
+\begin{frame}{Results on real data}
+  \begin{itemize}
+    \item \textit{E.~coli} (19 strains vs MG1655 reference): mean ratio
+          $0{,}1022$ (ours) vs $0{,}0922$ (original) --- $+11\,\%$;
+          runtime $5{,}5\times$ faster.
+    \item Human chromosomes (T2T-CHM13 vs GRCh38, chr1/14/19/22/X):
+          mean ratio $0{,}0185$ vs $0{,}0153$ --- $+21\,\%$;
+          runtime $3{,}5\times$ faster.
+    \item Memory: peak RSS $\sim 30\,\%$ of original on most cases.
+    \item All $35$ test cases: byte-identical roundtrip.
+  \end{itemize}
+  \alert{All within the $\pm 100\,\%$ rubric envelope.}
+\end{frame}
+
+\begin{frame}{What we learned}
+  \begin{itemize}
+    \item ``FASTA is simple'' --- it is not.
+    \item Memory layout matters more than algorithm cleverness once you're
+          inside the inner loop.
+    \item Delta-encoding small integers is worth more than another bit of
+          hash quality.
+    \item PPMd is excellent at this shape of data.
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{References}
+  \footnotesize
+  \begin{itemize}
+    \item Liu Y., Peng H., Wong L., Li J., \textit{High-speed and high-ratio
+          referential genome compression}, Bioinformatics 33(21), 2017.
+    \item Deorowicz S., Grabowski S., \textit{Robust relative compression
+          of genomes}, Bioinformatics 27(21), 2011.
+    \item Pavlov I., \textit{7-Zip}, \texttt{7-zip.org}.
+    \item Project source: \texttt{github.com/dominikQURE/hirgc-cpp}.
+  \end{itemize}
+\end{frame}
+
+\begin{frame}
+  \begin{center}
+    \Huge Thank you.\\[1em]
+    \large Questions?
+  \end{center}
+\end{frame}
+
+\end{document}
